@@ -1100,8 +1100,10 @@ void usb_show_tree(void);
  */
 #if CONFIG_IS_ENABLED(USB_KEYBOARD)
 int usb_kbd_remove_for_test(void);
+int usb_kbd_check_verbose_key(int wait_ms);
 #else
 static inline int usb_kbd_remove_for_test(void) { return 0; }
+static inline int usb_kbd_check_verbose_key(int wait_ms) { return 0; }
 #endif
 
 #endif /*_USB_H_ */

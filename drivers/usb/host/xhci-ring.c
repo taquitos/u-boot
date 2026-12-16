@@ -458,7 +458,9 @@ static int event_ready(struct xhci_ctrl *ctrl)
  * @param expected	TRB type expected from Event TRB
  * Return: pointer to event trb
  */
-union xhci_trb *xhci_wait_for_event(struct xhci_ctrl *ctrl, trb_type expected)
+static union xhci_trb *xhci_wait_for_event_timeout(struct xhci_ctrl *ctrl,
+						   trb_type expected,
+						   unsigned long timeout_ms)
 {
 	trb_type type;
 	unsigned long ts = get_timer(0);
@@ -492,7 +494,7 @@ union xhci_trb *xhci_wait_for_event(struct xhci_ctrl *ctrl, trb_type expected)
 				le32_to_cpu(event->generic.field[3]));
 
 		xhci_acknowledge_event(ctrl);
-	} while (get_timer(ts) < XHCI_TIMEOUT);
+	} while (get_timer(ts) < timeout_ms);
 
 	if (expected == TRB_TRANSFER)
 		return NULL;
@@ -500,6 +502,11 @@ union xhci_trb *xhci_wait_for_event(struct xhci_ctrl *ctrl, trb_type expected)
 	printf("XHCI timeout on event type %d...\n", expected);
 
 	return NULL;
+}
+
+union xhci_trb *xhci_wait_for_event(struct xhci_ctrl *ctrl, trb_type expected)
+{
+	return xhci_wait_for_event_timeout(ctrl, expected, XHCI_TIMEOUT);
 }
 
 /*
@@ -565,7 +572,6 @@ static void abort_td(struct usb_device *udev, int ep_index)
 		field = le32_to_cpu(event->trans_event.flags);
 		BUG_ON(TRB_TO_SLOT_ID(field) != udev->slot_id);
 		BUG_ON(TRB_TO_EP_INDEX(field) != ep_index);
-		BUG_ON(GET_COMP_CODE(le32_to_cpu(event->trans_event.transfer_len != COMP_STOP)));
 		xhci_acknowledge_event(ctrl);
 
 		event = xhci_wait_for_event(ctrl, TRB_COMPLETION);
@@ -573,8 +579,8 @@ static void abort_td(struct usb_device *udev, int ep_index)
 			return;
 		type = TRB_FIELD_TO_TYPE(le32_to_cpu(event->event_cmd.flags));
 
-	} else {
-		printf("abort_td: Expected a TRB_TRANSFER TRB first\n");
+	} else if (type != TRB_COMPLETION) {
+		debug("abort_td: Unexpected TRB type %d\n", type);
 	}
 
 	comp = GET_COMP_CODE(le32_to_cpu(event->event_cmd.status));
@@ -583,6 +589,9 @@ static void abort_td(struct usb_device *udev, int ep_index)
 		(comp != COMP_SUCCESS && comp != COMP_CTX_STATE));
 	xhci_acknowledge_event(ctrl);
 
+	if (comp == COMP_CTX_STATE)
+		return;
+
 	addr = xhci_trb_virt_to_dma(ring->enq_seg,
 		(void *)((uintptr_t)ring->enqueue | ring->cycle_state));
 	xhci_queue_command(ctrl, addr, udev->slot_id, ep_index, TRB_SET_DEQ);
@@ -590,8 +599,9 @@ static void abort_td(struct usb_device *udev, int ep_index)
 	if (!event)
 		return;
 
+	comp = GET_COMP_CODE(le32_to_cpu(event->event_cmd.status));
 	BUG_ON(TRB_TO_SLOT_ID(le32_to_cpu(event->event_cmd.flags)) != udev->slot_id ||
-	       GET_COMP_CODE(le32_to_cpu(event->event_cmd.status)) != COMP_SUCCESS);
+	       (comp != COMP_SUCCESS && comp != COMP_CTX_STATE));
 	xhci_acknowledge_event(ctrl);
 }
 
@@ -633,8 +643,8 @@ static void record_transfer_result(struct usb_device *udev,
  * @param buffer	buffer to be read/written based on the request
  * Return: returns 0 if successful else -1 on failure
  */
-int xhci_bulk_tx(struct usb_device *udev, unsigned long pipe,
-			int length, void *buffer)
+int xhci_bulk_tx_timeout(struct usb_device *udev, unsigned long pipe,
+			 int length, void *buffer, unsigned long timeout_ms)
 {
 	int num_trbs = 0;
 	struct xhci_generic_trb *start_trb;
@@ -804,10 +814,11 @@ int xhci_bulk_tx(struct usb_device *udev, unsigned long pipe,
 	giveback_first_trb(udev, ep_index, start_cycle, start_trb);
 
 again:
-	event = xhci_wait_for_event(ctrl, TRB_TRANSFER);
+	event = xhci_wait_for_event_timeout(ctrl, TRB_TRANSFER, timeout_ms);
 	if (!event) {
 		debug("XHCI bulk transfer timed out, aborting...\n");
 		abort_td(udev, ep_index);
+		xhci_dma_unmap(ctrl, buf_64, length);
 		udev->status = USB_ST_NAK_REC;  /* closest thing to a timeout */
 		udev->act_len = 0;
 		return -ETIMEDOUT;
@@ -831,6 +842,12 @@ again:
 	xhci_dma_unmap(ctrl, buf_64, length);
 
 	return (udev->status != USB_ST_NOT_PROC) ? 0 : -1;
+}
+
+int xhci_bulk_tx(struct usb_device *udev, unsigned long pipe,
+		 int length, void *buffer)
+{
+	return xhci_bulk_tx_timeout(udev, pipe, length, buffer, XHCI_TIMEOUT);
 }
 
 /**

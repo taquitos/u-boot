@@ -14,6 +14,7 @@
 #include <malloc.h>
 #include <mapmem.h>
 #include <spl.h>
+#include <splash.h>
 #include <stdio_dev.h>
 #include <video.h>
 #include <video_console.h>
@@ -597,9 +598,27 @@ static int show_splash(struct udevice *dev)
 	u8 *data = SPLASH_START(u_boot_logo);
 	int ret;
 
-	ret = video_bmp_display(dev, map_to_sysmem(data), -4, 4, true);
+	ret = video_bmp_display(dev, map_to_sysmem(data),
+				BMP_ALIGN_CENTER, BMP_ALIGN_CENTER, true);
+	if (!ret)
+		video_sync(dev, true);
 
-	return 0;
+	return ret;
+}
+
+int video_show_logo(void)
+{
+	struct udevice *dev;
+	int ret;
+
+	if (!CONFIG_IS_ENABLED(VIDEO_LOGO))
+		return 0;
+
+	ret = uclass_first_device_err(UCLASS_VIDEO, &dev);
+	if (ret)
+		return ret;
+
+	return show_splash(dev);
 }
 
 int video_default_font_height(struct udevice *dev)
@@ -719,14 +738,11 @@ static int video_post_probe(struct udevice *dev)
 		return ret;
 	}
 
-	if (CONFIG_IS_ENABLED(VIDEO_LOGO) &&
-	    !CONFIG_IS_ENABLED(SPLASH_SCREEN) && !plat->hide_logo) {
-		ret = show_splash(dev);
-		if (ret) {
-			log_debug("Cannot show splash screen\n");
-			return ret;
-		}
-	}
+	/*
+	 * Splash drawing is deferred to preboot ("checkverbose") so holding
+	 * a verbose boot key prevents the logo from ever appearing on HDMI.
+	 */
+	video_sync(dev, true);
 
 	/* register cyclic as soon as the first video device is probed */
 	if (CONFIG_IS_ENABLED(CYCLIC) && (gd->flags && GD_FLG_RELOC) &&

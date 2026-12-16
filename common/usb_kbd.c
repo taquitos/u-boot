@@ -16,6 +16,7 @@
 #include <stdio_dev.h>
 #include <time.h>
 #include <watchdog.h>
+#include <linux/delay.h>
 #include <asm/byteorder.h>
 #ifdef CONFIG_SANDBOX
 #include <asm/state.h>
@@ -32,6 +33,7 @@
 #define USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_NUMPAD_2021		0x029f
 
 #define USB_VENDOR_ID_KEYCHRON	0x3434
+#define USB_VENDOR_ID_CYTRENCE	0x39c9
 
 #define USB_HID_QUIRK_POLL_NO_REPORT_IDLE	BIT(0)
 
@@ -477,6 +479,104 @@ static int usb_kbd_getc(struct stdio_dev *sdev)
 	return data->usb_kbd_buffer[data->usb_out_pointer];
 }
 
+static int usb_kbd_report_verbose_mode(const uint8_t *rep)
+{
+	int i;
+
+	/* Left or Right Shift held -> verbose Linux boot */
+	if (rep[0] & (LEFT_SHIFT | RIGHT_SHIFT))
+		return 1;
+
+	for (i = 2; i < USB_KBD_BOOT_REPORT_SIZE; i++) {
+		if (rep[i] == 0x19) /* 'v' / 'V' */
+			return 1;
+		if (rep[i] == 0x29 || rep[i] == 0x2c) /* Esc or Space */
+			return 2;
+	}
+
+	return 0;
+}
+
+int usb_kbd_check_verbose_key(int wait_ms)
+{
+	struct stdio_dev *sdev;
+	struct usb_device *udev;
+	struct usb_kbd_pdata *data;
+	struct usb_interface *iface;
+	ALLOC_ALIGN_BUFFER(uint8_t, report, USB_KBD_BOOT_REPORT_SIZE,
+			   USB_DMA_MINALIGN);
+	unsigned long start;
+	int mode = 0;
+
+	sdev = stdio_get_by_name(DEVNAME);
+	if (!sdev || !sdev->priv)
+		return 0;
+
+	udev = (struct usb_device *)sdev->priv;
+	data = udev->privptr;
+	if (!data)
+		return 0;
+
+	iface = &udev->config.if_desc[data->ifnum];
+
+	/* Direct HID GET_REPORT catches keys held since power-on (skip devices that STALL EP0) */
+	if (udev->descriptor.idVendor != USB_VENDOR_ID_CYTRENCE) {
+		memset(report, 0, USB_KBD_BOOT_REPORT_SIZE);
+		if (usb_get_report(udev, iface->desc.bInterfaceNumber,
+				   1, 0, report, USB_KBD_BOOT_REPORT_SIZE) >= 0) {
+			mode = usb_kbd_report_verbose_mode(report);
+			if (mode)
+				goto done;
+		}
+	}
+
+	/* Also inspect any initial report already captured at probe time */
+	if (data->new) {
+		mode = usb_kbd_report_verbose_mode(data->new);
+		if (mode)
+			goto done;
+	}
+
+	/* Briefly poll interrupt pipe for held or tapped keys */
+	start = get_timer(0);
+	while (get_timer(start) < (unsigned long)wait_ms) {
+		usb_kbd_poll_for_event(udev);
+		if (data->new) {
+			mode = usb_kbd_report_verbose_mode(data->new);
+			if (mode)
+				break;
+		}
+		if (udev->descriptor.idVendor != USB_VENDOR_ID_CYTRENCE) {
+			memset(report, 0, USB_KBD_BOOT_REPORT_SIZE);
+			if (usb_get_report(udev, iface->desc.bInterfaceNumber,
+					   1, 0, report, USB_KBD_BOOT_REPORT_SIZE) >= 0) {
+				mode = usb_kbd_report_verbose_mode(report);
+				if (mode)
+					break;
+			}
+		}
+		while (data->usb_in_pointer != data->usb_out_pointer) {
+			int c = usb_kbd_getc(sdev);
+
+			if (c == 'v' || c == 'V') {
+				mode = 1;
+				break;
+			}
+			if (c == 0x1b || c == ' ') {
+				mode = 2;
+				break;
+			}
+		}
+		if (mode)
+			break;
+	}
+
+done:
+	/* Drain buffered chars so held keys do not leak into autoboot */
+	data->usb_out_pointer = data->usb_in_pointer;
+	return mode;
+}
+
 /* probes the USB device dev for keyboard type. */
 static int usb_kbd_probe_dev(struct usb_device *dev, unsigned int ifnum)
 {
@@ -519,6 +619,7 @@ static int usb_kbd_probe_dev(struct usb_device *dev, unsigned int ifnum)
 	switch (dev->descriptor.idVendor) {
 	case USB_VENDOR_ID_APPLE:
 	case USB_VENDOR_ID_KEYCHRON:
+	case USB_VENDOR_ID_CYTRENCE:
 		quirks |= USB_HID_QUIRK_POLL_NO_REPORT_IDLE;
 		break;
 	default:
@@ -537,6 +638,11 @@ static int usb_kbd_probe_dev(struct usb_device *dev, unsigned int ifnum)
 	/* allocate input buffer aligned and sized to USB DMA alignment */
 	data->new = memalign(USB_DMA_MINALIGN,
 		roundup(USB_KBD_BOOT_REPORT_SIZE, USB_DMA_MINALIGN));
+	if (!data->new) {
+		free(data);
+		return 0;
+	}
+	memset(data->new, 0, USB_KBD_BOOT_REPORT_SIZE);
 
 	data->ifnum = ifnum;
 

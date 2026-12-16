@@ -422,6 +422,13 @@ bool video_is_active(void);
  */
 void *video_get_u_boot_logo(void);
 
+/**
+ * video_show_logo() - Display the embedded logo centered on the primary display
+ *
+ * Returns: 0 on success, negative error code on failure
+ */
+int video_show_logo(void);
+
 /*
  * bmp_display() - Display BMP (bitmap) data located in memory
  *
